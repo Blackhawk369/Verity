@@ -801,12 +801,18 @@ The response contains `payload`, `canonical`, `signature`,
 - `signer` is the attestation signing key's Stellar G-address, also recorded as
   `payload.attestor.stellar_account`. It is the keeper unless the operator set
   `ATTESTATION_SIGNING_SECRET`, in which case it is that separate key. Pin it to
-  the key your deployment operator publishes (the `keeper_public_key` in your
-  trusted `deployments/<name>.json` when no separate key is set). If the
-  signing key rotates, **independently** verify the replacement public key with
-  your deployment operator and explicitly pin it with
-  `TRUSTED_KEEPER_PUBLIC_KEY` for new attestations. Keep the old pin for
-  historical records: the deployment JSON may retain the original key.
+  the key your deployment operator publishes: `attestation_public_key` in your
+  trusted `deployments/<name>.json` (the keeper key when no separate key is set;
+  records written before this field have only `keeper_public_key`). The running
+  deployment also publishes the key it signs with now, as
+  `attestation_signing_key` in `GET /v1/config` and
+  `VERITY_ATTESTATION_SIGNING_KEY` in `/.well-known/stellar.toml`. Fetch these
+  over HTTPS from the operator's domain to cross-check the record. If the signing
+  key rotates, **independently** verify the replacement public key with your
+  deployment operator and explicitly pin it with
+  `TRUSTED_ATTESTATION_PUBLIC_KEY` (or `TRUSTED_KEEPER_PUBLIC_KEY`) for new
+  attestations. Keep the old pin for historical records: the deployment JSON may
+  retain the original key.
   Never derive a trusted key from this unverified response.
 - `delivered_to` is `null`: the record is signed and served by the API,
   with nothing pushed to Stellar 8004 or any other registry.
@@ -825,9 +831,9 @@ uses `verifyAttestation` from the [TypeScript SDK](#typescript-sdk), so it
 builds the SDK and runs inside `packages/sdk`.
 Set `SUBMISSION_ID` to a real settled UUID. `API` defaults to the local
 backend; `DEPLOYMENT` selects the trusted deployment file (default `testnet`).
-If your keeper rotated, first verify its **new** G-address through a
+If your signing key rotated, first verify its **new** G-address through a
 separately authenticated operator/deployment channel, then run the example
-with `TRUSTED_KEEPER_PUBLIC_KEY=G...` to explicitly trust it. Do not set the
+with `TRUSTED_ATTESTATION_PUBLIC_KEY=G...` to explicitly trust it. Do not set the
 override to `att.signer` or copy the response value before verifying its
 provenance. An old attestation must still be checked against its old key.
 Select the **trusted deployment configuration for the specific submission**,
@@ -852,7 +858,11 @@ if (!response.ok) throw new Error(`Attestation HTTP ${response.status}: ${await 
 const att = await response.json();
 
 const payload = verifyAttestation(att, {
-  trustedSigner: process.env.TRUSTED_KEEPER_PUBLIC_KEY ?? deployment.keeper_public_key,
+  trustedSigner:
+    process.env.TRUSTED_ATTESTATION_PUBLIC_KEY ??
+    process.env.TRUSTED_KEEPER_PUBLIC_KEY ??
+    deployment.attestation_public_key ??
+    deployment.keeper_public_key,
   networkPassphrase: deployment.network_passphrase,
   escrowGateContractId: deployment.escrow_gate_contract_id,
   submissionId: id,
@@ -870,7 +880,7 @@ your trusted key; and `schema` is `verity.attestation.v2`, with
 `subject.submission_id`, `network_passphrase` and `escrow_gate_contract_id`
 matching the request and your deployment record.
 
-A valid signature shows that Verity's keeper key attested to these verdict
+A valid signature shows that Verity's attestation key attested to these verdict
 record bytes; it is not a cryptographic proof of correctness. Check the
 signed record's `finalize_tx_hash` and the contract for the verdict itself:
 the contract is the authority. `claim.attestations` contains only votes the

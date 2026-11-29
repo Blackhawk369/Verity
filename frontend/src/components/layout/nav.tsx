@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { List, X } from "@phosphor-icons/react/dist/ssr";
@@ -10,6 +10,7 @@ import { useWallet } from "../wallet-provider";
 import { truncateMiddle } from "../../lib/format";
 import { FREIGHTER_INSTALL_URL } from "../../lib/config";
 import { Button } from "../ui/button";
+import { LiveStatus } from "../live-status";
 
 const LINKS = [
   { href: "/submissions", label: "Submissions" },
@@ -21,8 +22,22 @@ const LINKS = [
 
 export function Nav() {
   const pathname = usePathname();
-  const { account, connecting, problem, login, logout, dismissProblem } = useWallet();
+  const { account, connecting, networkOk, problem, login, logout, dismissProblem } = useWallet();
   const [menuOpen, setMenuOpen] = useState(false);
+  const persistentProblem = problem?.code === "wrong-network" && !networkOk;
+  const toggleRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        toggleRef.current?.focus();
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   return (
     <header className="sticky top-0 z-20 border-b border-border-subtle bg-surface/90 backdrop-blur">
@@ -59,6 +74,7 @@ export function Nav() {
         </div>
         <div className="flex items-center gap-2 sm:gap-3">
           <ThemeToggle />
+          <LiveStatus message={connecting ? "Connecting..." : ""} />
           {account ? (
             <div className="flex items-center gap-2">
               <span className="hidden font-mono text-xs text-text-secondary sm:inline">
@@ -69,11 +85,12 @@ export function Nav() {
               </Button>
             </div>
           ) : (
-            <Button variant="primary" onClick={login} disabled={connecting}>
+            <Button variant="primary" onClick={login} disabled={connecting} aria-busy={connecting}>
               {connecting ? "Connecting..." : "Connect wallet"}
             </Button>
           )}
           <Button
+            ref={toggleRef}
             variant="ghost"
             className="px-2 md:hidden"
             aria-label={menuOpen ? "Close menu" : "Open menu"}
@@ -113,7 +130,15 @@ export function Nav() {
       )}
 
       {problem && (
-        <div role="alert" className="border-t border-border-subtle bg-surface-raised">
+        <div
+          role="alert"
+          className={cn(
+            "border-t",
+            problem.code === "wrong-network"
+              ? "border-status-pending/40 bg-status-pending/15"
+              : "border-border-subtle bg-surface-raised"
+          )}
+        >
           <div className="mx-auto flex max-w-7xl items-start justify-between gap-4 px-4 py-3 text-sm sm:px-6 lg:px-8">
             <p className="text-text-primary">
               {problem.message}{" "}
@@ -128,14 +153,16 @@ export function Nav() {
                 </a>
               )}
             </p>
-            <button
-              type="button"
-              onClick={dismissProblem}
-              aria-label="Dismiss"
-              className="shrink-0 rounded-md p-1 text-text-tertiary transition-colors hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
-            >
-              <X size={16} />
-            </button>
+            {!persistentProblem && (
+              <button
+                type="button"
+                onClick={dismissProblem}
+                aria-label="Dismiss"
+                className="shrink-0 rounded-md p-1 text-text-tertiary transition-colors hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <X size={16} />
+              </button>
+            )}
           </div>
         </div>
       )}

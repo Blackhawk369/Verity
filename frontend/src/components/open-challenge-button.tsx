@@ -43,7 +43,7 @@ export function OpenChallengeButton({
   bondAsset?: BondAsset | "native";
 }) {
   const router = useRouter();
-  const { account, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
+  const { account, restoring, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
   const asset = resolveBondAsset(bondAsset);
   // Keep null until the visitor edits the field so a later refresh filling in
   // minBondStroops populates the default without overwriting user input.
@@ -183,6 +183,14 @@ export function OpenChallengeButton({
         The challenge window has closed. This submission is waiting to be finalized and can no
         longer be challenged.
       </p>
+    );
+  }
+
+  if (restoring) {
+    return (
+      <Button variant="secondary" disabled aria-busy="true">
+        Checking session...
+      </Button>
     );
   }
 

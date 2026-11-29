@@ -57,7 +57,7 @@ const ESCROW_REF_MAX_LENGTH = 128;
  * window shown here are the ones EscrowGate will actually apply. */
 export function NewSubmissionForm({ config }: { config: GateConfig }) {
   const router = useRouter();
-  const { account, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
+  const { account, restoring, connecting, networkOk, problem, login, reportWrongNetwork } = useWallet();
   const taskTypeId = useId();
   const asset = resolveBondAsset(config.bond_asset);
   // One key for this form: retrying after a declined signature reuses the
@@ -483,7 +483,11 @@ export function NewSubmissionForm({ config }: { config: GateConfig }) {
 
       <LiveStatus message={busy ? stepLabel : ""} />
 
-      {account ? (
+      {restoring ? (
+        <Button disabled aria-busy="true">
+          Checking session...
+        </Button>
+      ) : account ? (
         <Button
           onClick={handleSubmit}
           disabled={busy || !networkOk || !escrowRefTrimmed || !inputContent || !outputContent}

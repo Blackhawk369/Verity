@@ -1,395 +1,300 @@
-import test, { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { SubmissionRecord } from "escrow-gate";
+import { describe, it } from "node:test";
 import { ReplayInfrastructureError } from "./sandbox/runner.js";
 import { RetrievalTransientError } from "./sandbox/retrieval.js";
 import { NO_OUTPUT_HASH } from "./vote.js";
-import { createWorker, type WorkerDeps, type Assignment } from "./worker.js";
+import { createWorker, type Assignment, type SubmissionLike, type WorkerOptions } from "./worker.js";
 
-function makeSubmissionRecord(overrides: Partial<SubmissionRecord> = {}): SubmissionRecord {
-  const defaultInput = Buffer.from(JSON.stringify({ n: 42 }));
-  const inputHash = createHash("sha256").update(defaultInput).digest();
+const PUBLIC_KEY = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const OUTPUT_HASH = "b".repeat(64);
 
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
+const INPUT = Buffer.from(JSON.stringify({ n: 42 }));
+const FUNCTION = Buffer.from("return { result: input.n * 2 };");
+const SPEC = Buffer.from(JSON.stringify({ url: "https://example.com/api" }));
+
+function submission(input: Buffer, overrides: Partial<SubmissionLike> = {}): SubmissionLike {
   return {
-    id: 1n,
-    agent: "GAGENTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    escrow_ref: Buffer.alloc(32),
-    escrow_value: 1000n,
-    bond: 100n,
-    task_type: { tag: "Deterministic" } as any,
-    claimed_output_hash: Buffer.alloc(32),
-    submitted_at: 1000n,
-    challenge_window_s: 3600n,
     finalized: false,
-    resolution_method: null,
-    verdict: { tag: "Pending" } as any,
-    match_votes: 0n,
-    mismatch_votes: 0n,
-    input_hash: inputHash,
+    task_type: { tag: "Deterministic", values: undefined },
+    claimed_output_hash: Buffer.from("a".repeat(64), "hex"),
+    input_hash: sha256(input),
+    challenge_window_s: 3600n,
+    submitted_at: 1000n,
     ...overrides,
-  } as SubmissionRecord;
+  };
 }
 
-function createFakeDeps(overrides: Partial<WorkerDeps> = {}) {
-  const attestedCalls: Array<{ submissionId: bigint; outputHash: Buffer; matched: boolean }> = [];
-  let currentTimeMs = 2000 * 1000;
+interface Scenario {
+  /** Bytes of the input artifact named by the assignment's ref. */
+  input?: Buffer;
+  /** What the backend actually serves for the input ref. */
+  servedInput?: Buffer;
+  record?: Partial<SubmissionLike>;
+  attestError?: string;
+  options?: Partial<WorkerOptions>;
+}
 
-  const defaultInputBytes = Buffer.from(JSON.stringify({ n: 42 }));
+/** A worker over a fake backend, a fake contract and a fake clock. */
+function harness(scenario: Scenario = {}) {
+  const input = scenario.input ?? INPUT;
   const artifacts = new Map<string, Buffer>([
-    ["input-ref", defaultInputBytes],
-    ["fn-ref", Buffer.from("return { result: input.n * 2 };")],
+    [sha256(input).toString("hex"), scenario.servedInput ?? input],
+    [sha256(FUNCTION).toString("hex"), FUNCTION],
   ]);
+  const assignment: Assignment = {
+    chain_submission_id: "1",
+    input_ref: sha256(input).toString("hex"),
+    function_ref: sha256(FUNCTION).toString("hex"),
+  };
 
-  const deps: WorkerDeps = {
-    api: async <T>() =>
-      ({
-        replay_assignments: [],
-        spot_check_assignments: [],
-      } as unknown as T),
-    getSubmission: async () => makeSubmissionRecord(),
-    attest: async (params) => {
-      attestedCalls.push(params);
-      return { hash: "tx-hash-123" };
-    },
-    fetchArtifact: async (ref) => artifacts.get(ref) ?? defaultInputBytes,
-    runDeterministicFunction: async () => ({
-      outputHash: Buffer.alloc(32).toString("hex"),
-      engine: "fake-engine",
-    }),
-    runRetrieval: async () => ({
-      outputHash: Buffer.alloc(32).toString("hex"),
-      output: { ok: true },
-      engine: "fake-retrieval",
-    }),
-    hasConnectivity: async () => true,
-    now: () => currentTimeMs,
-    config: {
-      retryBudgetS: 120,
-      connectivityUrl: "http://control.test",
-    },
+  const state = {
+    nowMs: 1_050_000,
+    listed: [assignment] as Assignment[],
+    pollFails: false,
+    reads: 0,
+    errors: [] as string[],
+    votes: [] as Array<{ id: bigint; outputHash: string; matched: boolean }>,
+  };
+
+  const worker = createWorker({
+    publicKey: PUBLIC_KEY,
+    initialReexecutorId: "rex-1",
+    retrievalRetryBudgetS: 120,
+    connectivityCheckUrl: "https://control.example",
+    internetCheckUrl: "https://internet.example",
+    now: () => state.nowMs,
     log: {
       log: () => {},
       warn: () => {},
-      error: () => {},
+      error: (...args: unknown[]) => state.errors.push(args.join(" ")),
     },
-    ...overrides,
-  };
+    runDeterministicFunction: async () => ({ outputHash: OUTPUT_HASH, engine: "fake-sandbox" }),
+    runRetrieval: async () => ({ outputHash: OUTPUT_HASH, engine: "fake-retrieval" }),
+    hasConnectivity: async () => ({ reachable: true, public: true }),
+    client: {
+      get_submission: async () => {
+        state.reads++;
+        return { result: submission(input, scenario.record) };
+      },
+      attest_replay: async ({ submission_id, output_hash, matched }) => {
+        if (scenario.attestError) throw new Error(scenario.attestError);
+        state.votes.push({ id: submission_id, outputHash: output_hash.toString("hex"), matched });
+        return { signAndSend: async () => ({ result: { unwrap: () => {} }, sendTransactionResponse: { hash: "tx" } }) };
+      },
+    },
+    api: async <T>(path: string): Promise<T> => {
+      if (path === "/v1/reexecutors/rex-1/assignments") {
+        if (state.pollFails) throw new Error("network down");
+        return { replay_assignments: state.listed, spot_check_assignments: [] } as T;
+      }
+      if (path === "/v1/reexecutors/sync") {
+        return { reexecutor: { id: "rex-1", active: true, approved: true, stake_amount: "1" } } as T;
+      }
+      const hash = /^\/v1\/artifacts\/([0-9a-f]{64})$/.exec(path)?.[1];
+      const bytes = hash ? artifacts.get(hash) : undefined;
+      if (bytes) return { content_base64: bytes.toString("base64") } as T;
+      throw new Error(`unexpected API call: ${path}`);
+    },
+    ...scenario.options,
+  });
 
-  return {
-    deps,
-    attestedCalls,
-    setTime: (ms: number) => {
-      currentTimeMs = ms;
-    },
-    advanceSeconds: (s: number) => {
-      currentTimeMs += s * 1000;
-    },
-  };
+  return { worker, state };
 }
 
+const retrieval = (overrides: Partial<SubmissionLike> = {}): Partial<SubmissionLike> => ({
+  task_type: { tag: "Retrieval", values: undefined },
+  ...overrides,
+});
+
+const unreachable = async () => {
+  throw new RetrievalTransientError("gateway timeout HTTP 504");
+};
+
 describe("worker assignment and vote logic", () => {
-  it("can be imported without env vars and without network access", async () => {
-    const mod = await import("./worker.js");
-    assert.equal(typeof mod.createWorker, "function");
+  it("casts a matching vote when the replayed output equals the claim", async () => {
+    const { worker, state } = harness({ record: { claimed_output_hash: Buffer.from(OUTPUT_HASH, "hex") } });
+    await worker.pollOnce();
+    assert.deepEqual(state.votes, [{ id: 1n, outputHash: OUTPUT_HASH, matched: true }]);
   });
 
-  it("refuses to vote when input artifact bytes do not match on-chain input_hash", async () => {
-    const { deps, attestedCalls } = createFakeDeps({
-      fetchArtifact: async () => Buffer.from("corrupted input data"),
+  it("refuses to vote when the input bytes do not match the on-chain input_hash", async () => {
+    // The served bytes are consistent with their own ref but not with the chain.
+    const { worker, state } = harness({ record: { input_hash: Buffer.alloc(32, 7) } });
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.match(state.errors.join("\n"), /does not match the on-chain input_hash/);
+  });
+
+  it("refuses to vote when the backend serves bytes that do not match the artifact ref", async () => {
+    const { worker, state } = harness({ servedInput: Buffer.from("corrupted input data") });
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.match(state.errors.join("\n"), /whose sha256 is/);
+  });
+
+  it("votes mismatch with NO_OUTPUT_HASH when a deterministic input is not JSON", async () => {
+    const { worker, state } = harness({ input: Buffer.from("invalid json {{{") });
+    await worker.pollOnce();
+    assert.deepEqual(state.votes, [{ id: 1n, outputHash: NO_OUTPUT_HASH, matched: false }]);
+  });
+
+  it("votes mismatch with NO_OUTPUT_HASH when a retrieval spec is not JSON", async () => {
+    const { worker, state } = harness({ input: Buffer.from("not a spec"), record: retrieval() });
+    await worker.pollOnce();
+    assert.deepEqual(state.votes, [{ id: 1n, outputHash: NO_OUTPUT_HASH, matched: false }]);
+  });
+
+  it("does not vote on a transient retrieval failure before giveUpAt", async () => {
+    const { worker, state } = harness({
+      input: SPEC,
+      record: retrieval(),
+      options: { runRetrieval: unreachable },
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
-
-    await assert.rejects(
-      () => worker.processAssignment(assignment),
-      /backend served an input artifact that does not match the on-chain input_hash/
-    );
-    assert.equal(attestedCalls.length, 0);
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.match(state.errors.join("\n"), /retrying for another 120s/);
   });
 
-  it("votes mismatch with NO_OUTPUT_HASH when deterministic input artifact is not JSON", async () => {
-    const rawNonJson = Buffer.from("invalid json {{{");
-    const inputHash = createHash("sha256").update(rawNonJson).digest();
-    const { deps, attestedCalls } = createFakeDeps({
-      getSubmission: async () => makeSubmissionRecord({ input_hash: inputHash }),
-      fetchArtifact: async (ref) => (ref === "input-ref" ? rawNonJson : Buffer.from("return 1;")),
+  it("votes mismatch after giveUpAt when this host has connectivity", async () => {
+    const { worker, state } = harness({
+      input: SPEC,
+      record: retrieval(),
+      options: { runRetrieval: unreachable },
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
-
-    await worker.processAssignment(assignment);
-    assert.equal(attestedCalls.length, 1);
-    assert.equal(attestedCalls[0].matched, false);
-    assert.equal(attestedCalls[0].outputHash.toString("hex"), NO_OUTPUT_HASH);
+    await worker.pollOnce();
+    state.nowMs += 119_000;
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    state.nowMs += 1_000;
+    await worker.pollOnce();
+    assert.deepEqual(state.votes, [{ id: 1n, outputHash: NO_OUTPUT_HASH, matched: false }]);
   });
 
-  it("votes mismatch with NO_OUTPUT_HASH when retrieval spec is not JSON", async () => {
-    const rawNonJson = Buffer.from("invalid retrieval spec");
-    const inputHash = createHash("sha256").update(rawNonJson).digest();
-    const { deps, attestedCalls } = createFakeDeps({
-      getSubmission: async () =>
-        makeSubmissionRecord({
-          input_hash: inputHash,
-          task_type: { tag: "Retrieval", values: undefined },
-        }),
-      fetchArtifact: async () => rawNonJson,
+  it("does not vote after giveUpAt when this host has no connectivity", async () => {
+    const { worker, state } = harness({
+      input: SPEC,
+      record: retrieval(),
+      options: { runRetrieval: unreachable, hasConnectivity: async () => ({ reachable: false, public: false }) },
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: null,
-    };
-
-    await worker.processAssignment(assignment);
-    assert.equal(attestedCalls.length, 1);
-    assert.equal(attestedCalls[0].matched, false);
-    assert.equal(attestedCalls[0].outputHash.toString("hex"), NO_OUTPUT_HASH);
+    await worker.pollOnce();
+    state.nowMs += 200_000;
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.match(state.errors.join("\n"), /no outbound connectivity; not voting/);
   });
 
-  it("retrieval transient error before giveUpAt throws and does not vote", async () => {
-    const validSpec = Buffer.from(JSON.stringify({ url: "https://example.com/api" }));
-    const inputHash = createHash("sha256").update(validSpec).digest();
-    const submittedAt = 1000n; // second 1000
+  it("caps the retry budget at half the challenge window", async () => {
+    const { worker, state } = harness({
+      input: SPEC,
+      record: retrieval({ challenge_window_s: 60n }),
+      options: { runRetrieval: unreachable },
+    });
+    await worker.pollOnce();
+    assert.match(state.errors.join("\n"), /retrying for another 30s/);
+    state.nowMs += 30_000;
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 1);
+  });
 
-    const { deps, attestedCalls, setTime } = createFakeDeps({
-      getSubmission: async () =>
-        makeSubmissionRecord({
-          input_hash: inputHash,
-          task_type: { tag: "Retrieval", values: undefined },
-          submitted_at: submittedAt,
-          challenge_window_s: 3600n, // budget = min(120, 1800) = 120
-        }),
-      fetchArtifact: async () => validSpec,
-      runRetrieval: async () => {
-        throw new RetrievalTransientError("gateway timeout HTTP 504");
+  it("counts the retry budget from submitted_at when that is later than the first failure", async () => {
+    const { worker, state } = harness({
+      input: SPEC,
+      record: retrieval({ submitted_at: 2000n }),
+      options: { runRetrieval: unreachable },
+    });
+    await worker.pollOnce(); // first failure at t=1050, giveUpAt = 2000 + 120
+    state.nowMs = 2_119_000;
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    state.nowMs = 2_120_000;
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 1);
+  });
+
+  it("votes mismatch with NO_OUTPUT_HASH on a guest error", async () => {
+    const { worker, state } = harness({
+      options: {
+        runDeterministicFunction: async () => {
+          throw new Error("guest threw");
+        },
       },
     });
-
-    setTime(1050 * 1000); // 50s elapsed (< 120s budget)
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: null,
-    };
-
-    await assert.rejects(
-      () => worker.processAssignment(assignment),
-      /retrieval inconclusive \(gateway timeout HTTP 504\); retrying for another/
-    );
-    assert.equal(attestedCalls.length, 0);
+    await worker.pollOnce();
+    assert.deepEqual(state.votes, [{ id: 1n, outputHash: NO_OUTPUT_HASH, matched: false }]);
   });
 
-  it("retrieval transient error after giveUpAt with connectivity votes mismatch", async () => {
-    const validSpec = Buffer.from(JSON.stringify({ url: "https://example.com/api" }));
-    const inputHash = createHash("sha256").update(validSpec).digest();
-    const submittedAt = 1000n;
-
-    const { deps, attestedCalls, setTime } = createFakeDeps({
-      getSubmission: async () =>
-        makeSubmissionRecord({
-          input_hash: inputHash,
-          task_type: { tag: "Retrieval", values: undefined },
-          submitted_at: submittedAt,
-          challenge_window_s: 3600n,
-        }),
-      fetchArtifact: async () => validSpec,
-      runRetrieval: async () => {
-        throw new RetrievalTransientError("gateway timeout HTTP 504");
-      },
-      hasConnectivity: async () => true,
-    });
-
-    // First attempt at t=1000 (firstUnreachable recorded as 1000)
-    setTime(1000 * 1000);
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: null,
-    };
-
-    await assert.rejects(() => worker.processAssignment(assignment));
-    assert.equal(attestedCalls.length, 0);
-
-    // Second attempt at t=1125 (> 1000 + 120 budget)
-    setTime(1125 * 1000);
-    await worker.processAssignment(assignment);
-    assert.equal(attestedCalls.length, 1);
-    assert.equal(attestedCalls[0].matched, false);
-    assert.equal(attestedCalls[0].outputHash.toString("hex"), NO_OUTPUT_HASH);
-  });
-
-  it("retrieval transient error after giveUpAt without connectivity throws and does not vote", async () => {
-    const validSpec = Buffer.from(JSON.stringify({ url: "https://example.com/api" }));
-    const inputHash = createHash("sha256").update(validSpec).digest();
-    const submittedAt = 1000n;
-
-    const { deps, attestedCalls, setTime } = createFakeDeps({
-      getSubmission: async () =>
-        makeSubmissionRecord({
-          input_hash: inputHash,
-          task_type: { tag: "Retrieval", values: undefined },
-          submitted_at: submittedAt,
-          challenge_window_s: 3600n,
-        }),
-      fetchArtifact: async () => validSpec,
-      runRetrieval: async () => {
-        throw new RetrievalTransientError("gateway timeout HTTP 504");
-      },
-      hasConnectivity: async () => false,
-    });
-
-    setTime(1000 * 1000);
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: null,
-    };
-
-    // First attempt
-    await assert.rejects(() => worker.processAssignment(assignment));
-
-    // Past budget, but no connectivity
-    setTime(1150 * 1000);
-    await assert.rejects(
-      () => worker.processAssignment(assignment),
-      /this host has no outbound connectivity; not voting/
-    );
-    assert.equal(attestedCalls.length, 0);
-  });
-
-  it("guest error in deterministic replay votes mismatch with NO_OUTPUT_HASH", async () => {
-    const { deps, attestedCalls } = createFakeDeps({
-      runDeterministicFunction: async () => {
-        throw new Error("guest syntax error or thrown exception");
+  it("does not vote on a ReplayInfrastructureError", async () => {
+    const { worker, state } = harness({
+      options: {
+        runDeterministicFunction: async () => {
+          throw new ReplayInfrastructureError("host failed to spawn worker thread");
+        },
       },
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
-
-    await worker.processAssignment(assignment);
-    assert.equal(attestedCalls.length, 1);
-    assert.equal(attestedCalls[0].matched, false);
-    assert.equal(attestedCalls[0].outputHash.toString("hex"), NO_OUTPUT_HASH);
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.match(state.errors.join("\n"), /host failed to spawn worker thread/);
   });
 
-  it("ReplayInfrastructureError in deterministic replay throws and does not vote", async () => {
-    const { deps, attestedCalls } = createFakeDeps({
-      runDeterministicFunction: async () => {
-        throw new ReplayInfrastructureError("host failed to spawn worker thread");
-      },
+  for (const code of ["23", "32"]) {
+    it(`marks the submission done on contract error #${code}`, async () => {
+      const { worker, state } = harness({ attestError: `HostError: Error(Contract, #${code})` });
+      await worker.pollOnce();
+      await worker.pollOnce();
+      assert.equal(state.reads, 1);
+      assert.deepEqual(state.errors, []);
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
+  }
 
-    await assert.rejects(
-      () => worker.processAssignment(assignment),
-      /host failed to spawn worker thread/
-    );
-    assert.equal(attestedCalls.length, 0);
+  it("retries after any other contract error", async () => {
+    const { worker, state } = harness({ attestError: "HostError: Error(Contract, #99)" });
+    await worker.pollOnce();
+    await worker.pollOnce();
+    assert.equal(state.reads, 2);
   });
 
-  it("contract error #23 (AlreadyAttested) marks assignment done without rethrowing", async () => {
-    const { deps } = createFakeDeps({
-      attest: async () => {
-        throw new Error("HostError: Error(Contract, #23)");
-      },
+  for (const code of ["20", "27"]) {
+    it(`pauses voting for 60s on contract error #${code}`, async () => {
+      const { worker, state } = harness({ attestError: `HostError: Error(Contract, #${code})` });
+      await worker.pollOnce();
+      assert.equal(worker.votingBlockedUntil, state.nowMs + 60_000);
+      await worker.pollOnce();
+      assert.equal(state.reads, 1);
+      state.nowMs += 60_000;
+      await worker.pollOnce();
+      assert.equal(state.reads, 2);
+      worker.stop();
     });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
+  }
 
-    // Does not throw
-    await worker.processAssignment(assignment);
-    assert.equal(worker.isAttested("1"), true);
+  it("marks a finalized submission done without voting", async () => {
+    const { worker, state } = harness({ record: { finalized: true } });
+    await worker.pollOnce();
+    await worker.pollOnce();
+    assert.equal(state.votes.length, 0);
+    assert.equal(state.reads, 1);
   });
 
-  it("contract error #20 (ReexecutorNotActive) pauses voting for 60s", async () => {
-    const { deps, setTime } = createFakeDeps({
-      attest: async () => {
-        throw new Error("HostError: Error(Contract, #20)");
-      },
-    });
-    setTime(10_000);
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
+  it("prunes per-submission state only after a successful poll", async () => {
+    const { worker, state } = harness();
+    await worker.pollOnce();
+    assert.equal(state.reads, 1);
+    const listed = state.listed;
 
-    await worker.processAssignment(assignment);
-    assert.equal(worker.isVotingBlocked(), true);
-    assert.equal(worker.getState().votingBlockedUntil, 70_000);
+    // A failed poll prunes nothing: submission 1 is still remembered as done.
+    state.pollFails = true;
+    await assert.rejects(() => worker.pollOnce(), /network down/);
+    state.pollFails = false;
+    await worker.pollOnce();
+    assert.equal(state.reads, 1);
 
-    // After 60s, voting unblocks
-    setTime(70_001);
-    assert.equal(worker.isVotingBlocked(), false);
-  });
-
-  it("finalized submission is marked done without voting", async () => {
-    const { deps, attestedCalls } = createFakeDeps({
-      getSubmission: async () => makeSubmissionRecord({ finalized: true }),
-    });
-    const worker = createWorker(deps);
-    const assignment: Assignment = {
-      chain_submission_id: "1",
-      input_ref: "input-ref",
-      function_ref: "fn-ref",
-    };
-
-    await worker.processAssignment(assignment);
-    assert.equal(attestedCalls.length, 0);
-    assert.equal(worker.isAttested("1"), true);
-  });
-
-  it("pruneToListed only prunes after a successful poll", async () => {
-    let apiShouldFail = true;
-    const { deps } = createFakeDeps({
-      api: async <T>() => {
-        if (apiShouldFail) throw new Error("network down");
-        return {
-          replay_assignments: [{ chain_submission_id: "1", function_ref: null, input_ref: null }],
-          spot_check_assignments: [],
-        } as unknown as T;
-      },
-    });
-
-    const worker = createWorker(deps);
-    // Manually add id 2 to attested
-    worker.getState().attested.add("2");
-    assert.equal(worker.isAttested("2"), true);
-
-    // Failing poll: id 2 is not pruned
-    await assert.rejects(() => worker.pollOnce("rex-1"));
-    assert.equal(worker.isAttested("2"), true);
-
-    // Successful poll listing only id 1: id 2 is pruned
-    apiShouldFail = false;
-    await worker.pollOnce("rex-1");
-    assert.equal(worker.isAttested("2"), false);
+    // A successful poll that no longer lists it drops the state.
+    state.listed = [];
+    await worker.pollOnce();
+    state.listed = listed;
+    await worker.pollOnce();
+    assert.equal(state.reads, 2);
   });
 });

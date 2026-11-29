@@ -1,28 +1,21 @@
 import "dotenv/config";
 import "./net.js";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Keypair } from "@stellar/stellar-sdk";
 import { basicNodeSigner } from "@stellar/stellar-sdk/contract";
 import { Client as EscrowGateClient } from "escrow-gate";
-import { REPLAY_ENGINE, runDeterministicFunction } from "./sandbox/runner.js";
-import { hasConnectivity, runRetrieval } from "./sandbox/retrieval.js";
-import { assertSep10Challenge } from "./sep10.js";
-import { startHeartbeat } from "./heartbeat.js";
-import { createWorker } from "./worker.js";
-
-const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:3001";
-const NETWORK_PASSPHRASE = process.env.NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
-const RPC_URL = process.env.SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
-const CONTRACT_ID = requireEnv("ESCROW_GATE_CONTRACT_ID");
-const POLL_MS = numberEnv("POLL_INTERVAL_MS", 3000, 250);
-/** Well inside the backend's REEXECUTOR_LIVENESS_S (default 60 s). */
-const HEARTBEAT_MS = numberEnv("HEARTBEAT_INTERVAL_MS", 15_000, 1000);
-// How long a retrieval target may stay unreachable before this worker
-// concludes it is the target's fault (never longer than half the window).
-const RETRIEVAL_RETRY_BUDGET_S = numberEnv("RETRIEVAL_RETRY_BUDGET_S", 120, 1);
-// Any endpoint this worker must be able to reach anyway. If even this fails,
-// the problem is our network, and an unreachable target proves nothing.
-const CONNECTIVITY_CHECK_URL = process.env.CONNECTIVITY_CHECK_URL ?? RPC_URL;
-const ONCE = process.argv.includes("--once");
+import { REPLAY_ENGINE } from "./sandbox/runner.js";
+import { defaultInternetCheckUrl, warnIfProbePrivateAndNoInternet } from "./sandbox/retrieval.js";
+import {
+  isInsecureBackendUrl,
+  resolveSep10ServerConfig,
+  verifySep10Challenge,
+  type Sep10ServerConfig,
+} from "./sep10.js";
+import { findConfigMismatches, type BackendConfig } from "./config.js";
+import { ApiError, createWorker } from "./worker.js";
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -33,10 +26,49 @@ function requireEnv(name: string): string {
   return value;
 }
 
+/** Reads the signing key from REEXECUTOR_SECRET_KEY or from the file named by
+ * REEXECUTOR_SECRET_KEY_FILE (trimmed), so container deployments can mount a
+ * secret file instead of exposing the key in `docker inspect` or process.env.
+ * Refuses to start when both are set, when neither is set, or when the file is
+ * unreadable or empty. */
+function secretKeyEnv(): string {
+  const fromEnv = process.env.REEXECUTOR_SECRET_KEY;
+  const fromFile = process.env.REEXECUTOR_SECRET_KEY_FILE;
+  const hasEnv = fromEnv !== undefined && fromEnv !== "";
+  const hasFile = fromFile !== undefined && fromFile !== "";
+  if (hasEnv && hasFile) {
+    console.error("[reexecutor-agent] set either REEXECUTOR_SECRET_KEY or REEXECUTOR_SECRET_KEY_FILE, not both");
+    process.exit(1);
+  }
+  if (hasFile) {
+    const filePath = fromFile.trim();
+    let key: string;
+    try {
+      key = readFileSync(filePath, "utf8").trim();
+    } catch (err) {
+      console.error(
+        `[reexecutor-agent] failed to read REEXECUTOR_SECRET_KEY_FILE (${filePath}): ${(err as Error).message}`
+      );
+      process.exit(1);
+    }
+    if (!key) {
+      console.error(`[reexecutor-agent] REEXECUTOR_SECRET_KEY_FILE (${filePath}) is empty`);
+      process.exit(1);
+    }
+    return key;
+  }
+  const key = fromEnv?.trim();
+  if (key) return key;
+  console.error(
+    "[reexecutor-agent] REEXECUTOR_SECRET_KEY or REEXECUTOR_SECRET_KEY_FILE is required (see reexecutor-agent/.env.example)"
+  );
+  process.exit(1);
+}
+
 /** A numeric setting: unset or empty uses `fallback`; anything else must be a
  * finite number >= `min`, or the agent refuses to start. A bare `Number(...)`
  * turned a typo into NaN, i.e. a 1 ms poll loop or no retrieval retry wait. */
-function numberEnv(name: string, fallback: number, min: number): number {
+export function numberEnv(name: string, fallback: number, min: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
@@ -47,99 +79,165 @@ function numberEnv(name: string, fallback: number, min: number): number {
   return value;
 }
 
-const keypair = Keypair.fromSecret(requireEnv("REEXECUTOR_SECRET_KEY"));
-const publicKey = keypair.publicKey();
-const tag = `[reexecutor ${publicKey.slice(0, 8)}]`;
+export {
+  ApiError,
+  createWorker,
+  isNotRecognised,
+  type ApiFn,
+  type Assignment,
+  type EscrowGateLike,
+  type ReexecutorSyncRow,
+  type ReexecutorWorker,
+  type SubmissionLike,
+  type WorkerOptions,
+} from "./worker.js";
 
-const client = new EscrowGateClient({
-  contractId: CONTRACT_ID,
-  networkPassphrase: NETWORK_PASSPHRASE,
-  rpcUrl: RPC_URL,
-  publicKey,
-  ...basicNodeSigner(keypair, NETWORK_PASSPHRASE),
-});
-
-let token: string | null = null;
-
-async function login(): Promise<string> {
-  const challengeRes = await fetch(`${BACKEND_URL}/auth?account=${publicKey}`);
-  if (!challengeRes.ok) throw new Error(`SEP-10 challenge request failed: HTTP ${challengeRes.status}`);
-  const { transaction } = (await challengeRes.json()) as { transaction: string };
-  const tx = TransactionBuilder.fromXDR(transaction, NETWORK_PASSPHRASE);
-  assertSep10Challenge(tx, publicKey);
-  tx.sign(keypair);
-  const verifyRes = await fetch(`${BACKEND_URL}/auth`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ transaction: tx.toXDR() }),
-  });
-  const body = (await verifyRes.json()) as { token?: string; error?: string };
-  if (!body.token) throw new Error(`SEP-10 login failed: ${body.error ?? verifyRes.status}`);
-  return body.token;
-}
-
-/** The backend's JWT lives for an hour and this process lives for weeks, so
- * every call transparently re-authenticates once on a 401. */
-async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    token ??= await login();
-    const res = await fetch(`${BACKEND_URL}${path}`, {
-      method: init.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-    });
-    if (res.status === 401 && attempt === 0) {
-      token = null;
-      continue;
+async function verifyBackendConfig(backendUrl: string, contractId: string, networkPassphrase: string): Promise<void> {
+  const res = await fetch(`${backendUrl}/v1/config`);
+  if (!res.ok) throw new Error(`GET /v1/config failed: HTTP ${res.status}`);
+  const remote: unknown = await res.json();
+  if (!remote || typeof remote !== "object") {
+    throw new Error("GET /v1/config returned an unexpected payload");
+  }
+  const mismatches = findConfigMismatches(
+    { contractId, networkPassphrase },
+    remote as BackendConfig
+  );
+  if (mismatches.length > 0) {
+    console.error(`[reexecutor-agent] refusing to start: backend at ${backendUrl} does not match this worker's configuration:`);
+    for (const mismatch of mismatches) {
+      console.error(`[reexecutor-agent]   ${mismatch}`);
     }
-    const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-    if (!res.ok) throw new Error(`${init.method ?? "GET"} ${path} -> ${res.status}: ${data.error ?? "request failed"}`);
-    return data;
+    process.exit(1);
   }
 }
 
-async function fetchArtifact(ref: string): Promise<Buffer> {
-  const contentHash = ref.split(/[\\/]/).pop()!;
-  const { content_base64 } = await api<{ content_base64: string }>(`/v1/artifacts/${contentHash}`);
-  return Buffer.from(content_base64, "base64");
-}
-
-const worker = createWorker({
-  api,
-  getSubmission: async (id) => (await client.get_submission({ id })).result,
-  attest: async ({ submissionId, outputHash, matched }) => {
-    const tx = await client.attest_replay({
-      reexecutor: publicKey,
-      submission_id: submissionId,
-      output_hash: outputHash,
-      matched,
-    });
-    const sent = await tx.signAndSend();
-    sent.result.unwrap();
-    return { hash: sent.sendTransactionResponse?.hash };
-  },
-  fetchArtifact,
-  runDeterministicFunction,
-  runRetrieval,
-  hasConnectivity,
-  config: {
-    retryBudgetS: RETRIEVAL_RETRY_BUDGET_S,
-    connectivityUrl: CONNECTIVITY_CHECK_URL,
-  },
-  publicKey,
-});
-
 async function main() {
+  const backendUrl = process.env.BACKEND_URL ?? "http://localhost:3001";
+  const networkPassphrase = process.env.NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
+  const rpcUrl = process.env.SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const contractId = requireEnv("ESCROW_GATE_CONTRACT_ID");
+  const pollMs = numberEnv("POLL_INTERVAL_MS", 3000, 250);
+  /** Well inside the backend's REEXECUTOR_LIVENESS_S (default 60 s). */
+  const heartbeatMs = numberEnv("HEARTBEAT_INTERVAL_MS", 15_000, 1000);
+  // How long a retrieval target may stay unreachable before this worker
+  // concludes it is the target's fault (never longer than half the window).
+  const retrievalRetryBudgetS = numberEnv("RETRIEVAL_RETRY_BUDGET_S", 120, 1);
+  // Any endpoint this worker must be able to reach anyway. If even this fails,
+  // the problem is our network, and an unreachable target proves nothing.
+  const connectivityCheckUrl = process.env.CONNECTIVITY_CHECK_URL || rpcUrl;
+  // When CONNECTIVITY_CHECK_URL is a private address, this public endpoint must
+  // be reachable to prove internet access before voting mismatch on an unreachable target.
+  const internetCheckUrl = process.env.INTERNET_CHECK_URL || defaultInternetCheckUrl(networkPassphrase);
+  const once = process.argv.includes("--once");
+  // SEP-10 trust anchors. All three are optional: anything missing is
+  // discovered once from the backend's /.well-known/stellar.toml at startup,
+  // so pnpm dev and the compose fleet need no extra configuration. Set them to
+  // pin the server instead of trusting the toml (see reexecutor-agent/.env.example).
+  const sep10ServerKey = process.env.SEP10_SERVER_KEY;
+  const sep10HomeDomain = process.env.SEP10_HOME_DOMAIN;
+  const sep10WebAuthDomain = process.env.SEP10_WEB_AUTH_DOMAIN;
+
+  const keypair = Keypair.fromSecret(secretKeyEnv());
+  const publicKey = keypair.publicKey();
+  const tag = `[reexecutor ${publicKey.slice(0, 8)}]`;
+
+  const client = new EscrowGateClient({
+    contractId,
+    networkPassphrase,
+    rpcUrl,
+    publicKey,
+    ...basicNodeSigner(keypair, networkPassphrase),
+  });
+
+  let token: string | null = null;
+
+  /** The server key and domains a challenge must match, discovered once from
+   * the backend's stellar.toml unless pinned in the environment. Resolved at
+   * startup (below) so a misconfigured worker fails before it signs
+   * anything; login reuses the same resolution. */
+  let sep10ConfigPromise: Promise<Sep10ServerConfig> | null = null;
+  function sep10Config(): Promise<Sep10ServerConfig> {
+    sep10ConfigPromise ??= resolveSep10ServerConfig({
+      backendUrl,
+      serverKey: sep10ServerKey,
+      homeDomain: sep10HomeDomain,
+      webAuthDomain: sep10WebAuthDomain,
+    });
+    return sep10ConfigPromise;
+  }
+
+  async function login(): Promise<string> {
+    const challengeRes = await fetch(`${backendUrl}/auth?account=${publicKey}`);
+    if (!challengeRes.ok) throw new Error(`SEP-10 challenge request failed: HTTP ${challengeRes.status}`);
+    const { transaction } = (await challengeRes.json()) as { transaction: string };
+    // The challenge is only signed once it proves it came from the expected
+    // server, for the expected domains, inside its time bounds — a challenge
+    // from any other server is refused here, before the signature exists.
+    const tx = verifySep10Challenge(transaction, await sep10Config(), networkPassphrase, publicKey);
+    tx.sign(keypair);
+    const verifyRes = await fetch(`${backendUrl}/auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ transaction: tx.toXDR() }),
+    });
+    const body = (await verifyRes.json()) as { token?: string; error?: string };
+    if (!body.token) throw new Error(`SEP-10 login failed: ${body.error ?? verifyRes.status}`);
+    return body.token;
+  }
+
+  /** The backend's JWT lives for an hour and this process lives for weeks, so
+   * every call transparently re-authenticates once on a 401. */
+  async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      token ??= await login();
+      const res = await fetch(`${backendUrl}${path}`, {
+        method: init.method ?? "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      });
+      if (res.status === 401 && attempt === 0) {
+        token = null;
+        continue;
+      }
+      const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+      if (!res.ok) {
+        throw new ApiError(res.status, `${init.method ?? "GET"} ${path} -> ${res.status}: ${data.error ?? "request failed"}`);
+      }
+      return data;
+    }
+  }
+
+  const worker = createWorker({
+    api,
+    client,
+    publicKey,
+    heartbeatIntervalMs: heartbeatMs,
+    retrievalRetryBudgetS,
+    connectivityCheckUrl,
+    internetCheckUrl,
+  });
+
   console.log(`[reexecutor-agent] starting as ${publicKey}`);
   console.log(`[reexecutor-agent] replay engine: ${REPLAY_ENGINE}`);
+  await warnIfProbePrivateAndNoInternet(connectivityCheckUrl, internetCheckUrl);
+  if (isInsecureBackendUrl(backendUrl)) {
+    console.warn(
+      `[reexecutor-agent] BACKEND_URL is plain http to a public host (${backendUrl}) — a challenge fetched over it can be swapped on the path. Prefer https.`
+    );
+  }
+  // Fail fast on a server we cannot trust, before the first login signs anything.
+  const sep10 = await sep10Config();
+  console.log(
+    `[reexecutor-agent] SEP-10 server key ${sep10.serverKey.slice(0, 8)}… home domain ${sep10.homeDomain} web-auth domain ${sep10.webAuthDomain}`
+  );
+  await verifyBackendConfig(backendUrl, contractId, networkPassphrase);
   // Mirrors this account's real on-chain stake into the backend, so an
   // account staked by script (or long ago) is assignable without re-staking.
-  const { reexecutor } = await api<{
-    reexecutor: { id: string; active: boolean; approved: boolean; stake_amount: string };
-  }>("/v1/reexecutors/sync", { method: "POST" });
+  const reexecutor = await worker.sync();
   console.log(
     `[reexecutor-agent] reexecutor_id=${reexecutor.id} stake=${reexecutor.stake_amount} stroops active=${reexecutor.active} approved=${reexecutor.approved}`
   );
@@ -150,30 +248,32 @@ async function main() {
     console.warn("[reexecutor-agent] not approved as a voter — on a deployment with the allow-list on, no work is assigned until the admin approves this account");
   }
 
-  if (ONCE) {
-    await worker.pollOnce(reexecutor.id);
+  if (once) {
+    await worker.pollOnce();
     return;
   }
   // A replay can run for minutes; the assignment poll cannot, so liveness
   // is reported on its own timer. A backend that predates the endpoint
   // answers 404 and the poll keeps the worker online as before.
-  startHeartbeat(
-    () => api<unknown>(`/v1/reexecutors/${reexecutor.id}/heartbeat`, { method: "POST" }).then(() => {}),
-    HEARTBEAT_MS,
-    (err) => console.warn(`${tag} heartbeat failed (the assignment poll still reports liveness):`, err.message)
-  );
+  worker.startHeartbeat();
   // eslint-disable-next-line no-constant-condition
   while (true) {
     try {
-      await worker.pollOnce(reexecutor.id);
+      await worker.pollOnce();
     } catch (err) {
       console.error(`${tag} poll failed, will retry:`, (err as Error).message);
     }
-    await new Promise((r) => setTimeout(r, POLL_MS));
+    await new Promise((r) => setTimeout(r, pollMs));
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] !== undefined &&
+  pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

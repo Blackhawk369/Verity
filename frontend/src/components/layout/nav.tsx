@@ -22,7 +22,7 @@ const LINKS = [
 
 export function Nav() {
   const pathname = usePathname();
-  const { account, connecting, networkOk, problem, login, logout, dismissProblem } = useWallet();
+  const { account, restoring, connecting, networkOk, problem, login, logout, dismissProblem } = useWallet();
   const [menuOpen, setMenuOpen] = useState(false);
   const persistentProblem = problem?.code === "wrong-network" && !networkOk;
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -75,7 +75,13 @@ export function Nav() {
         <div className="flex items-center gap-2 sm:gap-3">
           <ThemeToggle />
           <LiveStatus message={connecting ? "Connecting..." : ""} />
-          {account ? (
+          {restoring ? (
+            // Inert while the session is still being checked: "Connect wallet"
+            // here would start a sign-in nobody may need.
+            <Button variant="secondary" disabled aria-busy="true">
+              Checking session...
+            </Button>
+          ) : account ? (
             <div className="flex items-center gap-2">
               <span className="hidden font-mono text-xs text-text-secondary sm:inline">
                 {truncateMiddle(account, 4, 4)}
